@@ -80,6 +80,7 @@ function resetState() {
     bays: BAY_X.map(() => null),   // car occupying each bay
     queues: BAY_X.map(() => []),   // cars waiting in line in front of each station
     lastLoad: 0,
+    moving: null,                  // queued car waiting for a new spot (click a station to choose)
   };
 }
 
@@ -465,6 +466,7 @@ function removeCar(car) {
   scene.remove(car.group);
   car.bar.tex.dispose();
   car.bar.sprite.material.dispose();
+  if (state.moving === car) state.moving = null;
   const i = cars.indexOf(car);
   if (i >= 0) cars.splice(i, 1);
   if (car.queueSlot < 0) {
@@ -494,6 +496,43 @@ function promoteFromQueue(bay) {
   next.patience = PATIENCE_S;
   state.bays[bay] = next;
   reindexQueue(bay);
+}
+
+// Move a queued car sideways to another station: parks in an empty bay, or joins that station's line.
+// Returns true if the car moved.
+function moveQueuedCar(car, target) {
+  const from = car.bay;
+  if (target === from) { setMsg('That is already this station\'s line.'); return false; }
+  const targetFree = !state.bays[target] && state.queues[target].length === 0;
+  if (!targetFree && state.queues[target].length >= MAX_QUEUE) {
+    setMsg(`Station ${target + 1}'s line is full.`);
+    return false;
+  }
+  // Take the car out of its current line
+  const fromQ = state.queues[from];
+  const idx = fromQ.indexOf(car);
+  if (idx >= 0) fromQ.splice(idx, 1);
+  reindexQueue(from);
+
+  car.bay = target;
+  if (targetFree) {
+    state.bays[target] = car;
+    car.queueSlot = -1;
+    car.patience = PATIENCE_S;
+    setMsg(`Parked at station ${target + 1}.`);
+  } else {
+    car.queueSlot = state.queues[target].length;
+    state.queues[target].push(car);
+    setMsg(`Joined station ${target + 1}'s line as #${car.queueSlot + 1}.`);
+  }
+  return true;
+}
+
+function cancelMove() {
+  if (!state.moving) return;
+  state.moving.selected = false;
+  state.moving = null;
+  setMsg('Move cancelled.');
 }
 
 // Arrivals go to an empty bay if one is free; otherwise they join the shortest line
@@ -586,15 +625,57 @@ renderer.domElement.addEventListener('click', (e) => {
   pointer.y = -(e.clientY / innerHeight) * 2 + 1;
   raycaster.setFromCamera(pointer, camera);
   const hits = raycaster.intersectObjects(cars.map((c) => c.group), true);
-  if (hits.length === 0) return;
+  if (hits.length === 0) {
+    // Clicked the ground: if a queued car is selected, send it to the nearest station
+    if (state.moving) {
+      const ground = new THREE.Vector3();
+      raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), ground);
+      let nearest = -1, nearestDist = Infinity;
+      BAY_X.forEach((x, i) => {
+        const d = Math.abs(ground.x - x);
+        if (d < nearestDist) { nearest = i; nearestDist = d; }
+      });
+      if (nearest < 0 || nearestDist > 1.6) {
+        setMsg('Click in front of a station to move the car there. Escape cancels.');
+        return;
+      }
+      const moving = state.moving;
+      if (moveQueuedCar(moving, nearest)) {
+        moving.selected = false;
+        state.moving = null;
+      }
+    }
+    return;
+  }
   let obj = hits[0].object;
   while (obj && !cars.some((c) => c.group === obj)) obj = obj.parent;
   const car = cars.find((c) => c.group === obj);
   if (!car || car.leaving) return;
-  if (car.queueSlot >= 0) {
-    setMsg(`Waiting in line - you are #${car.queueSlot + 1} for this station.`);
+
+  // Clicking the car that is already selected cancels the move
+  if (state.moving === car) { car.selected = false; cancelMove(); return; }
+
+  // A selected car is waiting to move: clicking any car at a station chooses that station
+  if (state.moving) {
+    const moving = state.moving;
+    if (moveQueuedCar(moving, car.bay)) {
+      moving.selected = false;
+      state.moving = null;
+    }
     return;
   }
+
+  if (car.queueSlot >= 0) {
+    // Queued car: select it so the next station click moves it
+    if (state.moving) state.moving.selected = false;
+    state.moving = car;
+    car.selected = true;
+    setMsg(`Car #${car.queueSlot + 1} selected. Click a station to move it there. Escape or click the car to cancel.`);
+    return;
+  }
+
+  // Parked car: any pending move is cancelled, then plug in / unplug as before
+  if (state.moving) cancelMove();
   car.plugged = !car.plugged;
   if (car.plugged) car.patience = PATIENCE_S; // patience only counts while unplugged
   updateCable(car.bay, car);
@@ -602,6 +683,7 @@ renderer.domElement.addEventListener('click', (e) => {
 });
 
 addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.moving) { state.moving.selected = false; cancelMove(); return; }
   if (e.key === 'p' || e.key === 'P') {
     if (state.ended) return;
     state.priceIdx = (state.priceIdx + 1) % PRICES.length;
@@ -663,13 +745,22 @@ function animate() {
   // Visuals
   for (const car of cars) {
     // Drive toward the bay or the car's place in line
+    // Drive toward the car's bay and its place in line (moves sideways too)
+    const targetX = BAY_X[car.bay];
     const targetZ = car.queueSlot < 0 ? 0 : QUEUE_Z0 + car.queueSlot * QUEUE_GAP;
+    const dx = targetX - car.group.position.x;
     const dz = targetZ - car.group.position.z;
-    car.group.position.z += Math.sign(dz) * Math.min(Math.abs(dz), MOVE_SPEED * dt);
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0) {
+      const step = Math.min(dist, MOVE_SPEED * dt);
+      car.group.position.x += (dx / dist) * step;
+      car.group.position.z += (dz / dist) * step;
+    }
     const charging = car.plugged;
     const urgent = !charging && car.patience < 5;
     car.body.material.color.setHex(urgent ? 0xff5d5d : car.baseColor);
-    car.body.material.emissive.setHex(charging ? 0x0f3d24 : 0x000000);
+    // Green glow while charging, amber while selected for a move
+    car.body.material.emissive.setHex(charging ? 0x0f3d24 : car.selected ? 0x6b5a00 : 0x000000);
     // Refresh the charge bar a few times a second to keep it cheap
     car.bar.timer += dt;
     if (car.bar.timer > 0.2) { car.bar.timer = 0; drawChargeBar(car); }
@@ -697,7 +788,18 @@ resetState();
 start();
 animate();
 // Read-only debug hook used by automated playtests
-window.__evDemo = () => ({ timeLeft: state.timeLeft, money: state.money, served: state.served, lost: state.lost, queues: state.queues.map((q) => q.length), bays: state.bays.map((c) => (c ? { plugged: c.plugged, soc: c.soc } : null)) });
+// Screen position of a world point, used by automated tests to click precisely
+const toScreen = (x, y, z) => {
+  const v = new THREE.Vector3(x, y, z).project(camera);
+  return { x: ((v.x + 1) / 2) * innerWidth, y: ((-v.y + 1) / 2) * innerHeight };
+};
+window.__evDemo = () => ({
+  timeLeft: state.timeLeft, money: state.money, served: state.served, lost: state.lost,
+  queues: state.queues.map((q) => q.length),
+  bays: state.bays.map((c) => (c ? { plugged: c.plugged, soc: c.soc } : null)),
+  queued: cars.filter((c) => c.queueSlot >= 0).map((c) => ({ bay: c.bay, slot: c.queueSlot, ...toScreen(c.group.position.x, 0.6, c.group.position.z) })),
+  stationSpot: BAY_X.map((x) => toScreen(x, 0, 0.5)),
+});
 </script>
 </body>
 </html>
