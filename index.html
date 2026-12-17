@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>EV Charging Sim - 60 Second Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; font-family: system-ui, Segoe UI, Arial, sans-serif; color: #e6edf7; }
+  #hud { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; pointer-events: none; }
+  .panel { background: rgba(10,18,32,0.78); border: 1px solid #2b3d5c; border-radius: 10px; padding: 10px 14px; min-width: 150px; }
+  .label { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #8aa0c2; }
+  .value { font-size: 22px; font-weight: 700; }
+  #gaugeBar { height: 10px; background: #1b2a44; border-radius: 6px; overflow: hidden; margin-top: 6px; }
+  #gaugeFill { height: 100%; width: 0%; background: #3ddc84; transition: width 0.1s; }
+  #msg { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: rgba(10,18,32,0.85); border: 1px solid #2b3d5c; border-radius: 10px; padding: 10px 18px; font-size: 15px; pointer-events: none; text-align: center; }
+  #end { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(5,9,16,0.75); }
+  #end .card { background: #0f1a2d; border: 1px solid #2b3d5c; border-radius: 14px; padding: 28px 36px; text-align: center; min-width: 340px; }
+  #end h1 { margin: 0 0 10px; font-size: 26px; }
+  #end p { margin: 6px 0; font-size: 16px; color: #b9c8e0; }
+  #end .big { font-size: 28px; font-weight: 700; color: #3ddc84; }
+  #end small { display: block; margin-top: 16px; color: #8aa0c2; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="panel"><div class="label">Time left</div><div class="value" id="time">60</div></div>
+  <div class="panel"><div class="label">Earnings</div><div class="value" id="money">$0.00</div></div>
+  <div class="panel"><div class="label">Reputation</div><div class="value" id="rep">0</div></div>
+  <div class="panel" style="min-width:220px">
+    <div class="label" id="loadLabel">Grid load</div>
+    <div class="value" id="load">0 kW</div>
+    <div id="gaugeBar"><div id="gaugeFill"></div></div>
+  </div>
+  <div class="panel"><div class="label">Price / kWh (P)</div><div class="value" id="price">$0.45</div></div>
+</div>
+<div id="msg">Click a parked car to start or stop charging. Press P to change price.</div>
+<div id="end">
+  <div class="card">
+    <h1>Demo Complete</h1>
+    <p>Earned <span class="big" id="endMoney">$0.00</span></p>
+    <p>Cars served: <b id="endServed">0</b></p>
+    <p>Cars lost: <b id="endLost">0</b></p>
+    <p>Energy delivered: <b id="endKwh">0 kWh</b></p>
+    <p>Reputation: <b id="endRep">0</b></p>
+    <small>Press R to play again</small>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+// ---------- Config ----------
+const DEMO_SECONDS = 60;
+const SITE_LIMIT_KW = 200;         // transformer limit shared by all bays (4 x 50 kW, so each car gets full power)
+const CHARGER_MAX_KW = 50;         // per-bay DC output
+const FULL_CHARGE_S = 15;          // a car fills from empty-to-target in this many seconds at full power
+const FULL_CHARGE_KWH = CHARGER_MAX_KW * FULL_CHARGE_S / 3600;
+const PRICES = [3.50, 4.50, 6.00]; // $/kWh, scaled up because demo sessions are short
+const BAY_X = [-6, -2, 2, 6];
+const PATIENCE_S = 20;
+const MAX_QUEUE = 3;               // cars allowed in line per station
+const QUEUE_Z0 = 3.4;              // first queue spot, in front of the bay
+const QUEUE_GAP = 3.3;             // spacing between cars in line
+const MOVE_SPEED = 5;              // units per second for cars driving into place
+
+// ---------- State ----------
+let state;
+function resetState() {
+  state = {
+    timeLeft: DEMO_SECONDS,
+    money: 0, kwh: 0, served: 0, lost: 0, rep: 0,
+    priceIdx: 1, spawnTimer: 1.0, ended: false,
+    bays: BAY_X.map(() => null),   // car occupying each bay
+    queues: BAY_X.map(() => []),   // cars waiting in line in front of each station
+    lastLoad: 0,
+  };
+}
+
+// ---------- Renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fb8cf);          // dusk sky
+scene.fog = new THREE.Fog(0x9fb8cf, 30, 70);
+
+// Image-based lighting gives realistic reflections on paint and glass
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(0, 9.5, 16);
+camera.lookAt(0, 0.6, -1);
+
+// Warm low sun with soft shadows, plus a cool sky fill
+const sun = new THREE.DirectionalLight(0xffe2b8, 2.2);
+sun.position.set(-9, 14, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.03;
+sun.shadow.radius = 4;
+Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 16, bottom: -16, near: 1, far: 50 });
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xcfe6ff, 0x4a4032, 0.6));
+
+// ---------- Procedural textures (no image files needed) ----------
+function canvasTex(w, h, draw, repeatX = 1, repeatY = 1) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeatX, repeatY);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+
+// Asphalt: dark grey with speckle noise
+const asphaltMap = canvasTex(512, 512, (g, w, h) => {
+  g.fillStyle = '#3a3f46'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 9000; i++) {
+    const v = 40 + Math.random() * 60 | 0;
+    g.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    g.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 2, 1 + Math.random() * 2);
+  }
+}, 6, 6);
+
+// Building facade with windows
+const facadeMap = canvasTex(512, 256, (g, w, h) => {
+  g.fillStyle = '#c9b8a0'; g.fillRect(0, 0, w, h);
+  for (let row = 0; row < 4; row++) for (let col = 0; col < 8; col++) {
+    const lit = Math.random() < 0.3;
+    g.fillStyle = lit ? '#ffe2a0' : '#3c4a5c';
+    g.fillRect(14 + col * 62, 18 + row * 58, 34, 36);
+  }
+}, 2, 1);
+
+// Charger screen
+const screenMap = canvasTex(128, 128, (g, w, h) => {
+  g.fillStyle = '#06121f'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#3ddc84'; g.font = 'bold 40px Arial'; g.textAlign = 'center';
+  g.fillText('EV', w / 2, 56);
+  g.fillStyle = '#9fd9ff'; g.font = 'bold 22px Arial';
+  g.fillText('50 kW', w / 2, 96);
+});
+
+const asphalt = new THREE.MeshStandardMaterial({ map: asphaltMap, roughness: 0.92, metalness: 0 });
+const concrete = new THREE.MeshStandardMaterial({ color: 0x9a9890, roughness: 0.9 });
+const paintWhite = new THREE.MeshStandardMaterial({ color: 0xf2f2ec, roughness: 0.6 });
+const grass = new THREE.MeshStandardMaterial({ color: 0x4f7a3a, roughness: 1 });
+
+// Road/lot ground
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(44, 30), asphalt);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Sidewalk strip at the back, with curb
+const sidewalk = new THREE.Mesh(new THREE.BoxGeometry(44, 0.25, 4), concrete);
+sidewalk.position.set(0, 0.12, -10.5);
+sidewalk.receiveShadow = true;
+scene.add(sidewalk);
+
+// Grass verge beyond the lot
+const verge = new THREE.Mesh(new THREE.PlaneGeometry(60, 12), grass);
+verge.rotation.x = -Math.PI / 2;
+verge.position.set(0, 0.01, -18);
+verge.receiveShadow = true;
+scene.add(verge);
+
+// Building backdrop
+const building = new THREE.Mesh(
+  new THREE.BoxGeometry(40, 9, 3),
+  new THREE.MeshStandardMaterial({ map: facadeMap, roughness: 0.85 })
+);
+building.position.set(0, 4.5, -23);
+building.castShadow = true;
+scene.add(building);
+
+// Trees: trunk plus two-tone canopy
+const leafMat = new THREE.MeshStandardMaterial({ color: 0x3f6b2f, roughness: 1 });
+const leafMat2 = new THREE.MeshStandardMaterial({ color: 0x55813a, roughness: 1 });
+const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5a4330, roughness: 1 });
+for (const tx of [-16, 15]) {
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.28, 2.4, 8), trunkMat);
+  trunk.position.set(tx, 1.2, -14);
+  trunk.castShadow = true;
+  const canopy = new THREE.Mesh(new THREE.IcosahedronGeometry(1.8, 1), leafMat);
+  canopy.position.set(tx, 3.4, -14);
+  canopy.castShadow = true;
+  const canopy2 = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2, 1), leafMat2);
+  canopy2.position.set(tx + 0.9, 4.4, -14.5);
+  canopy2.castShadow = true;
+  scene.add(trunk, canopy, canopy2);
+}
+
+// Bay lines: painted white with slight sheen
+for (let i = 0; i <= BAY_X.length; i++) {
+  const x = i === 0 ? BAY_X[0] - 2 : i === BAY_X.length ? BAY_X[3] + 2 : (BAY_X[i - 1] + BAY_X[i]) / 2;
+  const line = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.02, 3.6), paintWhite);
+  line.position.set(x, 0.012, 0);
+  line.receiveShadow = true;
+  scene.add(line);
+}
+// Accessible-style wheel stops in front of each bay
+for (const x of BAY_X) {
+  const stop = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.14, 0.25), concrete);
+  stop.position.set(x, 0.07, 1.4);
+  stop.castShadow = true;
+  stop.receiveShadow = true;
+  scene.add(stop);
+}
+
+// Transformer cabinet (grey steel with vents)
+const transformer = new THREE.Mesh(
+  new RoundedBoxGeometry(2.2, 1.7, 1.5, 4, 0.12),
+  new THREE.MeshStandardMaterial({ color: 0x6d7b8c, metalness: 0.5, roughness: 0.45 })
+);
+transformer.position.set(-10, 0.85, -8);
+transformer.castShadow = true;
+transformer.receiveShadow = true;
+scene.add(transformer);
+
+// Street lamp (emissive head, no extra real lights for performance)
+const lamp = new THREE.Group();
+const lampPole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 5, 10),
+  new THREE.MeshStandardMaterial({ color: 0x3a3f48, metalness: 0.6, roughness: 0.4 }));
+lampPole.position.y = 2.5; lampPole.castShadow = true;
+const lampHead = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.12, 0.35),
+  new THREE.MeshStandardMaterial({ color: 0x3a3f48, metalness: 0.6, roughness: 0.4, emissive: 0xffe8b0, emissiveIntensity: 0.6 }));
+lampHead.position.set(0.35, 5.0, 0);
+lamp.add(lampPole, lampHead);
+lamp.position.set(11, 0, -6);
+scene.add(lamp);
+
+// ---------- Chargers ----------
+const chargers = BAY_X.map((x) => {
+  const g = new THREE.Group();
+  const base = new THREE.Mesh(new RoundedBoxGeometry(0.7, 0.15, 0.6, 3, 0.05), concrete);
+  base.position.y = 0.075;
+  base.castShadow = true;
+  const pole = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16, 0.2, 2.2, 16),
+    new THREE.MeshStandardMaterial({ color: 0xdfe4ea, metalness: 0.3, roughness: 0.35 })
+  );
+  pole.position.y = 1.2;
+  pole.castShadow = true;
+  // Rounded cabinet with a small status screen on the front
+  const head = new THREE.Mesh(
+    new RoundedBoxGeometry(0.62, 0.95, 0.38, 4, 0.08),
+    new THREE.MeshStandardMaterial({ color: 0xf5f7fa, metalness: 0.1, roughness: 0.3, emissive: 0x000000 })
+  );
+  head.position.set(0, 2.25, 0);
+  head.castShadow = true;
+  const screen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.4, 0.3),
+    new THREE.MeshBasicMaterial({ map: screenMap })
+  );
+  screen.position.set(0, 2.4, 0.2);
+  // Cable holster on the side
+  const holster = new THREE.Mesh(
+    new THREE.BoxGeometry(0.12, 0.3, 0.2),
+    new THREE.MeshStandardMaterial({ color: 0x1a1d22, roughness: 0.6 })
+  );
+  holster.position.set(0.3, 1.5, 0.05);
+  g.add(base, pole, head, screen, holster);
+  g.position.set(x, 0, -2.6);
+  scene.add(g);
+  return { group: g, head, cable: null };
+});
+
+// ---------- Cars ----------
+const CAR_COLORS = [0xe85d5d, 0x5da9e8, 0xe8c85d, 0xb35de8, 0xf0f0f0, 0x5de8a1];
+const cars = [];
+
+// Shared car materials
+const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0d1822, roughness: 0.05, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05 });
+const trimMat = new THREE.MeshStandardMaterial({ color: 0x15181d, roughness: 0.5, metalness: 0.3 });
+const tireMat = new THREE.MeshStandardMaterial({ color: 0x101113, roughness: 0.95 });
+const rimMat = new THREE.MeshStandardMaterial({ color: 0xb8bec8, metalness: 0.9, roughness: 0.25 });
+const headlightMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff3d6, emissiveIntensity: 0.4 });
+const taillightMat = new THREE.MeshStandardMaterial({ color: 0xaa1111, emissive: 0xff2222, emissiveIntensity: 0.5 });
+const plateMat = new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughness: 0.5 });
+
+function makeCar(bayIndex) {
+  const group = new THREE.Group();
+  const color = CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)];
+  // Glossy painted lower body with clearcoat
+  const body = new THREE.Mesh(
+    new RoundedBoxGeometry(1.6, 0.65, 3.0, 4, 0.22),
+    new THREE.MeshPhysicalMaterial({ color, metalness: 0.25, roughness: 0.35, clearcoat: 1, clearcoatRoughness: 0.08 })
+  );
+  body.position.y = 0.55;
+  body.castShadow = true;
+  body.receiveShadow = true;
+  // Cabin with dark glass
+  const cabin = new THREE.Mesh(
+    new RoundedBoxGeometry(1.36, 0.55, 1.65, 4, 0.2),
+    glassMat
+  );
+  cabin.position.set(0, 1.1, -0.1);
+  cabin.castShadow = true;
+  // Roof and pillars in body colour, slightly darker
+  const roof = new THREE.Mesh(
+    new RoundedBoxGeometry(1.3, 0.08, 1.2, 2, 0.03),
+    new THREE.MeshPhysicalMaterial({ color, metalness: 0.25, roughness: 0.35, clearcoat: 1 })
+  );
+  roof.position.set(0, 1.42, -0.1);
+  roof.castShadow = true;
+  // Headlights and taillights
+  for (const sx of [-0.55, 0.55]) {
+    const hl = new THREE.Mesh(new RoundedBoxGeometry(0.3, 0.12, 0.05, 2, 0.02), headlightMat);
+    hl.position.set(sx, 0.7, -1.52);
+    const tl = new THREE.Mesh(new RoundedBoxGeometry(0.3, 0.14, 0.05, 2, 0.02), taillightMat);
+    tl.position.set(sx, 0.7, 1.52);
+    group.add(hl, tl);
+  }
+  // Number plate
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.12, 0.02), plateMat);
+  plate.position.set(0, 0.42, 1.52);
+  group.add(plate);
+  // Charging port on the rear-left flank (EV detail)
+  const port = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.03, 16),
+    new THREE.MeshStandardMaterial({ color: 0x2a2d33, roughness: 0.4 }));
+  port.rotation.z = Math.PI / 2;
+  port.position.set(0.81, 0.7, 0.8);
+  group.add(port);
+  // Wheels with rims
+  for (const wx of [-0.8, 0.8]) for (const wz of [-0.95, 0.95]) {
+    const wheel = new THREE.Group();
+    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.33, 0.33, 0.24, 20), tireMat);
+    tire.rotation.z = Math.PI / 2;
+    tire.castShadow = true;
+    const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.26, 12), rimMat);
+    rim.rotation.z = Math.PI / 2;
+    wheel.add(tire, rim);
+    wheel.position.set(wx, 0.33, wz);
+    group.add(wheel);
+  }
+  // Dark side-skirt trim
+  const skirt = new THREE.Mesh(new RoundedBoxGeometry(1.64, 0.1, 2.6, 2, 0.03), trimMat);
+  skirt.position.set(0, 0.2, 0);
+  skirt.castShadow = true;
+  group.add(body, cabin, roof, skirt);
+  group.position.set(BAY_X[bayIndex], 0, QUEUE_Z0 + 3); // drives in from the street side
+  scene.add(group);
+
+  const socStart0 = 0.15 + Math.random() * 0.4;
+  const car = {
+    bay: bayIndex,
+    group,
+    body,
+    baseColor: color,
+    socStart: socStart0,
+    soc: 0,
+    // Sized so a car from its starting charge fills in FULL_CHARGE_S at full power
+    capacityKwh: FULL_CHARGE_KWH / (1 - socStart0),
+    patience: PATIENCE_S,
+    plugged: false,
+    kwDelivered: 0,
+    cable: null,
+    queueSlot: -1,                 // -1 = in a bay, 0+ = position in line
+  };
+  car.soc = car.socStart;
+  car.bar = makeChargeBar();
+  group.add(car.bar.sprite);
+  drawChargeBar(car);
+  return car;
+}
+
+// Floating charge bar above each car: percentage, fill, and time remaining
+function makeChargeBar() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 96;
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sprite.scale.set(2.2, 0.82, 1);
+  sprite.position.set(0, 2.25, 0);
+  sprite.renderOrder = 10;
+  return { canvas, ctx: canvas.getContext('2d'), tex, sprite, timer: 0 };
+}
+
+function drawChargeBar(car) {
+  const { ctx, canvas, tex } = car.bar;
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(10,18,32,0.88)';
+  ctx.beginPath(); ctx.roundRect(4, 4, w - 8, h - 8, 14); ctx.fill();
+
+  // Progress track and fill
+  ctx.fillStyle = '#1b2a44';
+  ctx.beginPath(); ctx.roundRect(14, 12, w - 28, 22, 8); ctx.fill();
+  ctx.fillStyle = car.plugged ? '#3ddc84' : '#8aa0c2';
+  ctx.beginPath(); ctx.roundRect(14, 12, Math.max(8, (w - 28) * car.soc), 22, 8); ctx.fill();
+
+  // Time remaining from energy still needed divided by current delivery rate
+  let info;
+  if (car.plugged && car.kwDelivered > 0.5) {
+    const secs = Math.ceil(((1 - car.soc) * car.capacityKwh) / car.kwDelivered * 3600);
+    info = secs < 60 ? `${secs}s to full` : `${Math.ceil(secs / 60)} min to full`;
+  } else if (car.plugged) {
+    info = 'Starting...';
+  } else if (car.queueSlot >= 0) {
+    info = `In line #${car.queueSlot + 1} - ${Math.max(0, Math.ceil(car.patience))}s left`;
+  } else {
+    info = `Not charging - ${Math.max(0, Math.ceil(car.patience))}s patience`;
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 26px Arial';
+  ctx.fillText(`${Math.round(car.soc * 100)}%`, w / 2, 50);
+  ctx.font = '15px Arial';
+  ctx.fillStyle = '#b9c8e0';
+  ctx.fillText(info, w / 2, 78);
+  tex.needsUpdate = true;
+}
+
+// Cable from charger head to car body
+const cableMat = new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.7 });
+function updateCable(bayIndex, car) {
+  const ch = chargers[bayIndex];
+  if (car && car.plugged) {
+    if (!ch.cable) {
+      ch.cable = new THREE.Mesh(new THREE.BufferGeometry(), cableMat);
+      ch.cable.castShadow = true;
+      scene.add(ch.cable);
+    }
+    // Hanging cable curve from the charger holster down to the car's port
+    // Routed around the outside of the car so it never passes through the body
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(BAY_X[bayIndex] + 0.3, 1.5, -2.55),
+      new THREE.Vector3(BAY_X[bayIndex] + 0.5, 0.8, -2.0),
+      new THREE.Vector3(BAY_X[bayIndex] + 1.05, 0.2, -1.3),
+      new THREE.Vector3(BAY_X[bayIndex] + 1.05, 0.2, 0.0),
+      new THREE.Vector3(BAY_X[bayIndex] + 0.85, 0.7, 0.8),
+    ]);
+    ch.cable.geometry.dispose();
+    ch.cable.geometry = new THREE.TubeGeometry(curve, 24, 0.035, 8, false);
+    ch.cable.visible = true;
+  } else if (ch.cable) {
+    ch.cable.visible = false;
+  }
+}
+
+function removeCar(car) {
+  scene.remove(car.group);
+  car.bar.tex.dispose();
+  car.bar.sprite.material.dispose();
+  const i = cars.indexOf(car);
+  if (i >= 0) cars.splice(i, 1);
+  if (car.queueSlot < 0) {
+    // Car was in the bay: free it and bring up the next car in line
+    state.bays[car.bay] = null;
+    updateCable(car.bay, null);
+    promoteFromQueue(car.bay);
+  } else {
+    // Car was in line: drop it and close the gap behind it
+    const q = state.queues[car.bay];
+    const idx = q.indexOf(car);
+    if (idx >= 0) q.splice(idx, 1);
+    reindexQueue(car.bay);
+  }
+}
+
+function reindexQueue(bay) {
+  state.queues[bay].forEach((c, k) => { c.queueSlot = k; });
+}
+
+// Move the first car in line into an empty bay
+function promoteFromQueue(bay) {
+  const q = state.queues[bay];
+  if (state.bays[bay] || q.length === 0) return;
+  const next = q.shift();
+  next.queueSlot = -1;
+  next.patience = PATIENCE_S;
+  state.bays[bay] = next;
+  reindexQueue(bay);
+}
+
+// Arrivals go to an empty bay if one is free; otherwise they join the shortest line
+function spawnCar() {
+  let best = -1, bestLoad = Infinity;
+  for (let i = 0; i < BAY_X.length; i++) {
+    const q = state.queues[i];
+    if (q.length >= MAX_QUEUE) continue;
+    const load = q.length + (state.bays[i] ? 1 : 0);
+    if (load < bestLoad) { best = i; bestLoad = load; }
+  }
+  if (best < 0) {
+    // Every line is full: the driver gives up
+    state.lost++;
+    state.rep -= 1;
+    return;
+  }
+  const car = makeCar(best);
+  cars.push(car);
+  if (!state.bays[best] && state.queues[best].length === 0) {
+    state.bays[best] = car;
+    car.queueSlot = -1;
+  } else {
+    car.queueSlot = state.queues[best].length;
+    state.queues[best].push(car);
+  }
+}
+
+// ---------- Simulation ----------
+function currentPrice() { return PRICES[state.priceIdx]; }
+
+function simulate(dt) {
+  // Spawn arrivals; higher price slows arrivals
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnCar();
+    // Higher prices mean longer gaps between arrivals
+    state.spawnTimer = 2 + state.priceIdx * 1.5 + Math.random() * 2;
+  }
+
+  // Requested power from plugged cars (full rate, so each car fills in FULL_CHARGE_S)
+  let requested = 0;
+  for (const car of cars) {
+    if (car.plugged) {
+      car.requested = CHARGER_MAX_KW;
+      requested += car.requested;
+    }
+  }
+
+  // Transformer limit: brownout scales everyone down proportionally
+  const factor = requested > SITE_LIMIT_KW ? SITE_LIMIT_KW / requested : 1;
+  let delivered = 0;
+
+  for (const car of cars) {
+    if (car.plugged) {
+      car.kwDelivered = car.requested * factor;
+      delivered += car.kwDelivered;
+      const kwh = car.kwDelivered * dt / 3600;
+      car.soc = Math.min(1, car.soc + kwh / car.capacityKwh);
+      state.kwh += kwh;
+      state.money += kwh * currentPrice();
+      if (car.soc >= 1) {
+        state.served++;
+        state.rep += 1;
+        car.plugged = false;
+        car.leaving = true;
+        updateCable(car.bay, null);
+      }
+    } else {
+      car.patience -= dt;
+      if (car.patience <= 0) {
+        state.lost++;
+        state.rep -= 1;
+        car.leaving = true;
+      }
+    }
+  }
+  state.lastLoad = delivered;
+
+  // Remove finished cars
+  for (const car of [...cars]) if (car.leaving) removeCar(car);
+}
+
+// ---------- Input ----------
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+renderer.domElement.addEventListener('click', (e) => {
+  if (state.ended) return;
+  pointer.x = (e.clientX / innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(cars.map((c) => c.group), true);
+  if (hits.length === 0) return;
+  let obj = hits[0].object;
+  while (obj && !cars.some((c) => c.group === obj)) obj = obj.parent;
+  const car = cars.find((c) => c.group === obj);
+  if (!car || car.leaving) return;
+  if (car.queueSlot >= 0) {
+    setMsg(`Waiting in line - you are #${car.queueSlot + 1} for this station.`);
+    return;
+  }
+  car.plugged = !car.plugged;
+  if (car.plugged) car.patience = PATIENCE_S; // patience only counts while unplugged
+  updateCable(car.bay, car);
+  setMsg(car.plugged ? 'Charging started. Watch the grid load!' : 'Charging paused.');
+});
+
+addEventListener('keydown', (e) => {
+  if (e.key === 'p' || e.key === 'P') {
+    if (state.ended) return;
+    state.priceIdx = (state.priceIdx + 1) % PRICES.length;
+    setMsg(`Price changed to $${currentPrice().toFixed(2)}/kWh. Higher prices mean fewer arrivals.`);
+  }
+  if ((e.key === 'r' || e.key === 'R') && state.ended) start();
+});
+
+// ---------- HUD ----------
+const $ = (id) => document.getElementById(id);
+let msgTimer = 0;
+function setMsg(t) { $('msg').textContent = t; msgTimer = 3; }
+
+function updateHud() {
+  $('time').textContent = Math.max(0, Math.ceil(state.timeLeft));
+  $('money').textContent = `$${state.money.toFixed(2)}`;
+  $('rep').textContent = state.rep;
+  $('loadLabel').textContent = `Grid load (limit ${SITE_LIMIT_KW} kW)`;
+  $('load').textContent = `${state.lastLoad.toFixed(0)} kW`;
+  const pct = Math.min(100, (state.lastLoad / SITE_LIMIT_KW) * 100);
+  const fill = $('gaugeFill');
+  fill.style.width = pct + '%';
+  fill.style.background = pct > 100 ? '#ff5d5d' : pct > 80 ? '#f5c542' : '#3ddc84';
+  $('price').textContent = `$${currentPrice().toFixed(2)}`;
+}
+
+function showEnd() {
+  state.ended = true;
+  $('endMoney').textContent = `$${state.money.toFixed(2)}`;
+  $('endServed').textContent = state.served;
+  $('endLost').textContent = state.lost;
+  $('endKwh').textContent = `${state.kwh.toFixed(1)} kWh`;
+  $('endRep').textContent = state.rep;
+  $('end').style.display = 'flex';
+  setMsg('Demo over.');
+}
+
+// ---------- Loop ----------
+function start() {
+  for (const car of [...cars]) removeCar(car);
+  for (const ch of chargers) if (ch.cable) ch.cable.visible = false;
+  resetState();
+  $('end').style.display = 'none';
+  setMsg('Click a parked car to start or stop charging. Press P to change price.');
+  spawnCar(); spawnCar();
+}
+
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+
+  if (!state.ended) {
+    state.timeLeft -= dt;
+    simulate(dt);
+    if (state.timeLeft <= 0) { state.timeLeft = 0; showEnd(); }
+  }
+
+  // Visuals
+  for (const car of cars) {
+    // Drive toward the bay or the car's place in line
+    const targetZ = car.queueSlot < 0 ? 0 : QUEUE_Z0 + car.queueSlot * QUEUE_GAP;
+    const dz = targetZ - car.group.position.z;
+    car.group.position.z += Math.sign(dz) * Math.min(Math.abs(dz), MOVE_SPEED * dt);
+    const charging = car.plugged;
+    const urgent = !charging && car.patience < 5;
+    car.body.material.color.setHex(urgent ? 0xff5d5d : car.baseColor);
+    car.body.material.emissive.setHex(charging ? 0x0f3d24 : 0x000000);
+    // Refresh the charge bar a few times a second to keep it cheap
+    car.bar.timer += dt;
+    if (car.bar.timer > 0.2) { car.bar.timer = 0; drawChargeBar(car); }
+  }
+  chargers.forEach((ch, i) => {
+    const car = state.bays[i];
+    ch.head.material.emissive.setHex(car && car.plugged ? 0x1d6fd6 : car ? 0x8a6a10 : 0x0a4d2a);
+  });
+
+  if (msgTimer > 0) {
+    msgTimer -= dt;
+    if (msgTimer <= 0 && !state.ended) setMsg('Click a parked car to start or stop charging. Press P to change price.');
+  }
+  updateHud();
+  renderer.render(scene, camera);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+resetState();
+start();
+animate();
+// Read-only debug hook used by automated playtests
+window.__evDemo = () => ({ timeLeft: state.timeLeft, money: state.money, served: state.served, lost: state.lost, queues: state.queues.map((q) => q.length), bays: state.bays.map((c) => (c ? { plugged: c.plugged, soc: c.soc } : null)) });
+</script>
+</body>
+</html>
